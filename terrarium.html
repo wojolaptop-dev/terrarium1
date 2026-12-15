@@ -1,0 +1,1294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Kyle's Terrarium">
+  <title>Kyle's Living Terrarium</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: #08070a; overflow: hidden; touch-action: none;
+      display: flex; align-items: center; justify-content: center;
+      font-family: "Courier New", Courier, monospace;
+    }
+    #stage {
+      position: relative; width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+    }
+    canvas {
+      max-width: 100%; max-height: 100%;
+      aspect-ratio: 16 / 9;
+      image-rendering: -webkit-optimize-contrast;
+      image-rendering: pixelated;
+      box-shadow: 0 0 40px rgba(0, 0, 0, 0.9);
+      background: #0b0e12;
+    }
+    #rotateHint {
+      display: none; position: fixed; inset: 0; z-index: 99;
+      background: rgba(8, 10, 14, 0.92); color: #f6e7c1;
+      flex-direction: column; align-items: center; justify-content: center;
+      text-align: center; padding: 24px; font-size: 16px; letter-spacing: 1px;
+    }
+    @media (orientation: portrait) {
+      #rotateHint { display: flex; }
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="game" width="960" height="540"></canvas>
+  </div>
+  <div id="rotateHint">
+    <div style="font-size:28px;margin-bottom:10px;">↻</div>
+    <div>Rotate your iPhone to <b>Landscape</b><br>to view Kyle's Terrarium</div>
+  </div>
+
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. ASSET MANIFEST (Auto-replaced with Base64 by pack_terrarium.py)
+  // =========================================================================
+  const EMBEDDED_ASSETS = /*__EMBEDDED_ASSETS_START__*/ {
+    day:       'day.jpg',
+    night:     'night.jpg',
+    heroes:    'heroes.png',
+    portraits: 'portraits.png',
+    critters:  'critters.png',
+    flora:     'flora.png',
+    ui:        'ui.png'
+  } /*__EMBEDDED_ASSETS_END__*/;
+
+  const SHEET_GRIDS = {
+    heroes:    { rows: 4, cols: 6 },
+    portraits: { rows: 4, cols: 5 },
+    critters:  { rows: 5, cols: 6 },
+    flora:     { rows: 5, cols: 6 },
+    ui:        { rows: 5, cols: 6 }
+  };
+
+  const IMG = {};
+  let assetsReady = false;
+
+  function loadAllAssets(onDone) {
+    const keys = Object.keys(EMBEDDED_ASSETS);
+    let loaded = 0;
+    keys.forEach(k => {
+      const im = new Image();
+      im.onload = im.onerror = () => {
+        IMG[k] = im;
+        loaded++;
+        if (loaded === keys.length) { assetsReady = true; onDone(); }
+      };
+      im.src = EMBEDDED_ASSETS[k];
+    });
+  }
+
+  // =========================================================================
+  // 2. CANVAS & CONSTANTS (iPhone 6s Landscape 960x540 internal 16:9)
+  // =========================================================================
+  const W = 960, H = 540;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  ctx.imageSmoothingEnabled = false;
+
+  // Offscreen additive glow buffer (half-res for silky iPhone 6s performance)
+  const glowCanvas = document.createElement('canvas');
+  glowCanvas.width = W / 2;
+  glowCanvas.height = H / 2;
+  const gctx = glowCanvas.getContext('2d');
+
+  // Jar Interior Geometry (calibrated to Batch 1 Day/Night jar)
+  const JAR = {
+    left: 148, right: 812, top: 158, bottom: 438,
+    groundY: (x) => {
+      // Undulating moss floor contour matching the Batch 1 artwork
+      if (x < 260) return 350 - Math.sin((x - 148) / 112 * Math.PI) * 14; // Stump left hill
+      if (x < 575) return 352 + Math.sin((x - 260) / 110) * 8;           // Central clover meadow
+      if (x < 758) return 366;                                            // Pond surface level
+      return 350;                                                         // Right mossy stones
+    },
+    pond: { x1: 585, x2: 755, y1: 356, y2: 404 },
+    stumpX: 255,
+    airTop: 174
+  };
+
+  // Helper: iOS 15-safe rounded rectangle
+  function drawRoundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  // Helper: Draw sprite cell from any grid sheet
+  function drawCell(sheetKey, row, col, dx, dy, dw, dh, flipX = false, alpha = 1) {
+    const im = IMG[sheetKey];
+    if (!im || !im.complete || im.naturalWidth === 0) return;
+    const g = SHEET_GRIDS[sheetKey];
+    const cw = im.naturalWidth / g.cols;
+    const ch = im.naturalHeight / g.rows;
+    ctx.save();
+    if (alpha < 1) ctx.globalAlpha = alpha;
+    if (flipX) {
+      ctx.translate(dx + dw, dy);
+      ctx.scale(-1, 1);
+      ctx.drawImage(im, col * cw, row * ch, cw, ch, 0, 0, dw, dh);
+    } else {
+      ctx.drawImage(im, col * cw, row * ch, cw, ch, dx, dy, dw, dh);
+    }
+    ctx.restore();
+  }
+
+  function rand(a, b) { return a + Math.random() * (b - a); }
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+  function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+  // =========================================================================
+  // 3. PROCEDURAL WEB AUDIO RETRO SYNTH (Zero External Files)
+  // =========================================================================
+  const SFX = {
+    ctx: null,
+    muted: false,
+    unlock() {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) this.ctx = new AC();
+      }
+      if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+    },
+    tone(freq, dur, type = 'triangle', vol = 0.08, slideTo = null, delay = 0) {
+      if (this.muted || !this.ctx) return;
+      const t = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, t);
+      if (slideTo) osc.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(vol, t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      osc.connect(gain); gain.connect(this.ctx.destination);
+      osc.start(t); osc.stop(t + dur + 0.02);
+    },
+    click()  { this.tone(420, 0.06, 'triangle', 0.06, 280); },
+    spore()  { this.tone(520, 0.11, 'sine', 0.06, 780); },
+    pet()    { [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.18, 'triangle', 0.06, null, i * 0.055)); },
+    splash() { this.tone(240, 0.12, 'sine', 0.05, 580); this.tone(420, 0.1, 'sine', 0.03, 190, 0.04); },
+    lamp()   { this.tone(330, 0.09, 'square', 0.03, 440); },
+    talk()   { this.tone(rand(360, 520), 0.07, 'triangle', 0.045, rand(420, 600)); },
+    mist() {
+      if (this.muted || !this.ctx) return;
+      const dur = 0.25, len = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = this.ctx.createBufferSource(); src.buffer = buf;
+      const filt = this.ctx.createBiquadFilter(); filt.type = 'bandpass'; filt.frequency.value = 3200;
+      const g = this.ctx.createGain(); g.gain.value = 0.05;
+      src.connect(filt); filt.connect(g); g.connect(this.ctx.destination);
+      src.start();
+    },
+    rare() {
+      const notes = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      notes.forEach((n, i) => this.tone(n, 0.35, 'triangle', 0.075, null, i * 0.08));
+    },
+    alert() {
+      this.tone(440, 0.14, 'square', 0.05, 340, 0);
+      this.tone(340, 0.18, 'square', 0.05, 290, 0.15);
+    }
+  };
+
+  // =========================================================================
+  // 4. FAMILIARITY & PERSONAL DIALOGUE ENGINE (Knows Kyle!)
+  // =========================================================================
+  const HERO_DEFS = [
+    {
+      id: 'barnaby', name: 'Barnaby', title: 'Lantern Frog', row: 0,
+      homeX: 255, speed: 0.75, glowColor: [255, 195, 95],
+      greetings: {
+        morning: ["Morning, Kyle! Dew's fresh on the moss.", "Rise and shine, Kyle! Patrol's starting."],
+        day:     ["Hey Kyle! Everything in the jar is thriving.", "Good to see you, Kyle. Keeping watch!"],
+        evening: ["Lantern's lit, Kyle. Cozy evening ahead.", "Dusk looks magical through the glass, Kyle."],
+        night:   ["Still up, Kyle? My lantern's got us covered.", "Quiet night shift, Kyle. Spores are glowing."]
+      },
+      petLines: [
+        "Heh, thanks Kyle! That warms my cloak.",
+        "Best terrarium keeper around, Kyle!",
+        "My lantern shines brighter when you visit, Kyle."
+      ],
+      idleLines: [
+        "Checking the roots... all sturdy!",
+        "Think I spotted a new sprout over here.",
+        "Hey Kyle, look at the moss today!"
+      ]
+    },
+    {
+      id: 'pip', name: 'Pip', title: 'Pond Duckling', row: 1,
+      homeX: 615, speed: 0.95, glowColor: [255, 220, 145],
+      greetings: {
+        morning: ["Quack! Morning Kyle!! Pond's chilly!", "Hey Kyle! Ready for splash time?"],
+        day:     ["Hey Kyle! Watch me do a big splash!", "Kyle! The koi-wisps are dancing!"],
+        evening: ["Scarf's cozy tonight, Kyle!", "One last dip before bedtime, Kyle?"],
+        night:   ["*yawn* Nighty-night, Kyle...", "Dreaming of golden berries, Kyle..."]
+      },
+      petLines: [
+        "Eee! Thanks for the pets, Kyle!!",
+        "My scarf feels extra fluffy now, Kyle!",
+        "Quack-quack! You're the best, Kyle!"
+      ],
+      idleLines: [
+        "Splash! Splash! Perfect water!",
+        "Hey Kyle, drop a berry by the pond!",
+        "Waddling is serious business."
+      ]
+    },
+    {
+      id: 'milo', name: 'Milo', title: 'Mushroom Sprite', row: 2,
+      homeX: 430, speed: 0.82, glowColor: [140, 255, 190],
+      greetings: {
+        morning: ["Hey Kyle! Time to water the baby ferns.", "Morning, Kyle! The soil smells rich today."],
+        day:     ["Look at these blooms, Kyle!", "Hey Kyle! Drop some spores and watch me work."],
+        evening: ["The mushrooms glow best right now, Kyle.", "Evening, Kyle! Tending the twilight moss."],
+        night:   ["Shh, Kyle—listen to the spores humming.", "Nighttime is when the crystals grow, Kyle."]
+      },
+      petLines: [
+        "Hehe, careful of the moss on my cap, Kyle!",
+        "You've got a real green thumb, Kyle!",
+        "Aww, thank you Kyle! I feel radiant!"
+      ],
+      idleLines: [
+        "Grow big and bright, little sprout...",
+        "Hey Kyle, did you see that crystal flower?",
+        "A little mist would feel amazing right now."
+      ]
+    },
+    {
+      id: 'luma', name: 'Luma', title: 'Starlight Moth', row: 3,
+      homeX: 480, speed: 1.05, glowColor: [185, 165, 255],
+      greetings: {
+        morning: ["Soft morning light, Kyle... time for my nap.", "Hey Kyle, waking up slowly in my cloak."],
+        day:     ["Drifting in the sunbeams with you, Kyle.", "Hey Kyle! The air up here is so warm."],
+        evening: ["My favorite hour is here, Kyle!", "Evening, Kyle! Watch my wings light up."],
+        night:   ["Still awake, Kyle? I kept a starlight glow on for you.", "The stars outside match our jar tonight, Kyle."]
+      },
+      petLines: [
+        "Shimmer-soft! Thank you, Kyle!",
+        "Sending a little starlight your way, Kyle.",
+        "I love when you stop by to say hi, Kyle!"
+      ],
+      idleLines: [
+        "Floating near the cork... so peaceful.",
+        "Hey Kyle, wish on a falling spore!",
+        "The fireflies are putting on a show."
+      ]
+    }
+  ];
+
+  // =========================================================================
+  // 5. WORLD STATE
+  // =========================================================================
+  const SAVE_KEY = 'kyle_terrarium_v1';
+  const state = {
+    tick: 0,
+    dayCount: 1,
+    timeMode: 'realtime', // 'realtime' or 'timelapse'
+    simHour: new Date().getHours() + new Date().getMinutes() / 60,
+    growLamp: false,
+    activeTool: 0, // 0:Spore, 1:Mist, 2:Lamp, 3:Inspect, 4:Pet, 5:Hourglass
+    humidity: 0.45,
+    maxGen: 1,
+    menuOpen: false,
+    inspected: null,
+    banner: { heroRow: 0, moodCol: 1, speaker: 'Barnaby', text: 'Welcome home, Kyle! Your living terrarium is awake.', timer: 320 },
+    topAlert: null, // { title, subtitle, color, timer, maxTimer, iconRow, iconCol }
+    shootingStar: null,
+    heroes: [],
+    critters: [],
+    flora: [],
+    rareProps: [],
+    particles: [],
+    droplets: [],
+    dustMotes: [],
+    lastSave: Date.now()
+  };
+
+  function getTimePeriod(h) {
+    if (h >= 6 && h < 11)  return 'morning';
+    if (h >= 11 && h < 17) return 'day';
+    if (h >= 17 && h < 21) return 'evening';
+    return 'night';
+  }
+
+  function getNightFactor(h) {
+    // 0 = full day (10:00-16:00), 1 = full night (21:00-04:30)
+    if (h >= 9.5 && h <= 16.5) return 0;
+    if (h >= 21 || h <= 4.5)   return 1;
+    if (h > 16.5 && h < 21)    return (h - 16.5) / 4.5;
+    return 1 - (h - 4.5) / 5.0;
+  }
+
+  function pushBanner(heroRow, moodCol, speaker, text, duration = 260) {
+    state.banner = { heroRow, moodCol, speaker, text, timer: duration };
+  }
+
+  function triggerTopAlert(title, subtitle, color, iconRow, iconCol, isCrisis = false) {
+    state.topAlert = { title, subtitle, color, timer: 240, maxTimer: 240, iconRow, iconCol, isCrisis };
+    isCrisis ? SFX.alert() : SFX.rare();
+  }
+
+  // =========================================================================
+  // 6. ENTITY FACTORIES & ECOSYSTEM SEEDING
+  // =========================================================================
+  function createHero(def) {
+    const isFlyer = def.id === 'luma';
+    const x = def.homeX + rand(-30, 30);
+    const y = isFlyer ? rand(215, 275) : JAR.groundY(x);
+    return {
+      isHero: true,
+      id: def.id, name: def.name, title: def.title, row: def.row,
+      x, y, vx: 0, vy: 0,
+      targetX: x, targetY: y,
+      facingLeft: false,
+      action: 'idle', // idle, walk, special, sleep
+      actionTimer: rand(60, 140),
+      animTick: rand(0, 100),
+      bond: 20, // >= 60 unlocks Ascended Radiance aura!
+      radiancePulse: 0,
+      speech: null, // { text, timer }
+      glowColor: def.glowColor,
+      speed: def.speed
+    };
+  }
+
+  const CRITTER_TYPES = [
+    { key: 'beetle',  name: 'Glow-Beetle',   row: 0, realm: 'ground', size: 28, glow: [140, 255, 130], baseSpd: 0.7 },
+    { key: 'snail',   name: 'Crystal Snail', row: 1, realm: 'ground', size: 28, glow: [190, 150, 255], baseSpd: 0.35 },
+    { key: 'slime',   name: 'Moss Slime',    row: 2, realm: 'ground', size: 30, glow: [130, 255, 110], baseSpd: 0.6 },
+    { key: 'koi',     name: 'Koi-Wisp',      row: 3, realm: 'pond',   size: 30, glow: [90, 235, 255],  baseSpd: 0.8 },
+    { key: 'firefly', name: 'Firefly',       row: 4, realm: 'air',    size: 26, glow: [255, 225, 100], baseSpd: 1.1 }
+  ];
+
+  function spawnCritter(typeIdx, x, y, gen = 1, speed = null, sense = null, energy = 90) {
+    if (state.critters.length >= 28) return;
+    const t = CRITTER_TYPES[typeIdx];
+    let sx = x, sy = y;
+    if (sx == null) {
+      if (t.realm === 'pond') {
+        sx = rand(JAR.pond.x1 + 18, JAR.pond.x2 - 18);
+        sy = rand(JAR.pond.y1 + 12, JAR.pond.y2 - 10);
+      } else if (t.realm === 'air') {
+        sx = rand(JAR.left + 40, JAR.right - 40);
+        sy = rand(JAR.airTop + 20, 310);
+      } else {
+        sx = rand(JAR.left + 30, JAR.pond.x1 - 15);
+        sy = JAR.groundY(sx);
+      }
+    }
+    if (gen > state.maxGen) state.maxGen = gen;
+    state.critters.push({
+      isHero: false,
+      typeIdx, name: t.name, row: t.row, realm: t.realm, size: t.size, glowColor: t.glow,
+      x: sx, y: sy, vx: rand(-0.5, 0.5), vy: 0,
+      facingLeft: Math.random() < 0.5,
+      speed: clamp(speed ?? (t.baseSpd * rand(0.8, 1.25)), 0.25, 1.8),
+      senseRadius: clamp(sense ?? rand(65, 130), 45, 160),
+      energy, age: 0, maxAge: Math.floor(rand(2800, 5200)),
+      generation: gen,
+      state: 'move', stateTimer: 0, animTick: rand(0, 60)
+    });
+  }
+
+  function spawnFlora(x, kind = null, stage = 0) {
+    if (state.flora.length >= 26) return;
+    const fx = clamp(x ?? rand(JAR.left + 35, JAR.pond.x1 - 12), JAR.left + 28, JAR.pond.x1 - 10);
+    const fk = kind ?? Math.floor(rand(0, 3)); // 0:Mushroom, 1:Fern, 2:Crystal Flower
+    state.flora.push({
+      kind: fk, x: fx, y: JAR.groundY(fx),
+      growth: stage, // 0.0 -> 5.0
+      nutrition: 36 + fk * 8,
+      glowColor: fk === 0 ? [255, 210, 120] : (fk === 2 ? [150, 210, 255] : [120, 240, 140])
+    });
+  }
+
+  function spawnFoodDrop(x, y, col = null) {
+    if (state.flora.length >= 30) return;
+    const c = col ?? pick([0, 1, 2]); // 0:Acorn, 1:Berries, 2:Nutrient Orb
+    state.flora.push({
+      kind: 3, propCol: c, x: clamp(x, JAR.left + 25, JAR.right - 25),
+      y: clamp(y, JAR.airTop + 10, JAR.groundY(x)),
+      vy: 0, falling: true, growth: 5, nutrition: 48,
+      glowColor: c === 2 ? [110, 255, 150] : [255, 180, 100]
+    });
+  }
+
+  function spawnParticle(x, y, type, opts = {}) {
+    if (state.particles.length > 90) state.particles.shift();
+    state.particles.push({
+      x, y,
+      vx: opts.vx ?? rand(-0.4, 0.4),
+      vy: opts.vy ?? rand(-0.8, -0.2),
+      life: opts.life ?? 50, maxLife: opts.life ?? 50,
+      size: opts.size ?? 22,
+      type, // 'sparkle','heart','multiheart','splash','ripple','zzz','mist','spore','orb'
+      color: opts.color ?? '#fff5b8'
+    });
+  }
+
+  function seedWorld() {
+    state.heroes = HERO_DEFS.map(createHero);
+    state.critters = [];
+    state.flora = [];
+    state.rareProps = [];
+    state.dustMotes = Array.from({ length: 24 }, () => ({
+      x: rand(JAR.left + 20, JAR.right - 20),
+      y: rand(JAR.airTop, 360),
+      r: rand(1.2, 2.8),
+      spd: rand(0.12, 0.35),
+      phase: rand(0, Math.PI * 2)
+    }));
+
+    // Seed balanced wild ecosystem
+    for (let i = 0; i < 3; i++) spawnCritter(0); // Glow-Beetles
+    for (let i = 0; i < 2; i++) spawnCritter(1); // Crystal Snails
+    for (let i = 0; i < 3; i++) spawnCritter(2); // Moss Slimes
+    for (let i = 0; i < 3; i++) spawnCritter(3); // Pond Koi-Wisps
+    for (let i = 0; i < 4; i++) spawnCritter(4); // Fireflies
+
+    // Seed initial flora across the moss floor
+    for (let i = 0; i < 12; i++) {
+      spawnFlora(rand(JAR.left + 40, JAR.pond.x1 - 18), i % 3, rand(1.2, 4.2));
+    }
+
+    // Personal welcome greeting for Kyle
+    const period = getTimePeriod(state.simHour);
+    const greeter = period === 'night' ? state.heroes[3] : state.heroes[0];
+    const def = HERO_DEFS[greeter.row];
+    const line = pick(def.greetings[period]);
+    greeter.speech = { text: line, timer: 240 };
+    pushBanner(greeter.row, 1, greeter.name, line, 300);
+  }
+
+  // =========================================================================
+  // 7. RARE EVENTS ENGINE
+  // =========================================================================
+  function triggerRareEvent(forcedType = null) {
+    const type = forcedType ?? pick(['star', 'golden', 'crystal']);
+    if (type === 'star') {
+      const landX = rand(280, 560);
+      state.shootingStar = { x: 140, y: 40, tx: landX, ty: JAR.groundY(landX), progress: 0 };
+      triggerTopAlert('✦ SHOOTING STAR SHARD ✦', 'A fallen star is landing in your jar, Kyle!', '#ffe484', 4, 1);
+      const luma = state.heroes[3];
+      luma.action = 'special'; luma.actionTimer = 120;
+      luma.speech = { text: 'Kyle!! Make a wish!!', timer: 200 };
+      pushBanner(3, 1, 'Luma', 'A Shooting Star Shard fell into the jar, Kyle!', 280);
+    } else if (type === 'golden') {
+      const gx = rand(290, 550);
+      state.rareProps.push({ col: 0, x: gx, y: JAR.groundY(gx), life: 2400, glow: [255, 215, 90] });
+      for (let i = 0; i < 16; i++) spawnParticle(gx + rand(-40, 40), JAR.groundY(gx) - rand(10, 80), 'sparkle', { life: 70 });
+      triggerTopAlert('✦ GOLDEN SPORE BLOOM ✦', 'Radiant spores boost all flora & critters!', '#ffd666', 4, 0);
+      state.flora.forEach(f => { f.growth = Math.min(5, f.growth + 1.2); });
+      state.heroes.forEach(h => { h.radiancePulse = 180; });
+      pushBanner(2, 1, 'Milo', 'Whoa, Kyle! A Golden Spore Bloom just erupted!', 280);
+    } else if (type === 'crystal') {
+      const cx = rand(200, 540);
+      state.rareProps.push({ col: 3, x: cx, y: JAR.groundY(cx), life: 2600, glow: [195, 130, 255] });
+      for (let i = 0; i < 14; i++) spawnParticle(cx + rand(-30, 30), JAR.groundY(cx) - rand(5, 45), 'sparkle', { life: 65 });
+      triggerTopAlert('✦ CRYSTAL EMERGENCE ✦', 'A bioluminescent amethyst geode surfaced!', '#d4a6ff', 4, 3);
+      pushBanner(0, 2, 'Barnaby', 'By my lantern, Kyle—a glowing crystal cluster!', 280);
+    }
+  }
+
+  // =========================================================================
+  // 8. SIMULATION UPDATE LOOP (30 FPS Logic)
+  // =========================================================================
+  function updateSimulation() {
+    state.tick++;
+
+    // Clock update
+    if (state.timeMode === 'realtime') {
+      const d = new Date();
+      state.simHour = d.getHours() + d.getMinutes() / 60 + d.getSeconds() / 3600;
+    } else {
+      state.simHour += 0.0067; // ~2 minutes per full 24h cycle
+      if (state.simHour >= 24) { state.simHour -= 24; state.dayCount++; }
+    }
+
+    const nightF = getNightFactor(state.simHour);
+    const period = getTimePeriod(state.simHour);
+    state.humidity = Math.max(0.25, state.humidity - 0.00018);
+
+    // Shooting star animation
+    if (state.shootingStar) {
+      const s = state.shootingStar;
+      s.progress += 0.028;
+      const cx = s.x + (s.tx - s.x) * s.progress;
+      const cy = s.y + (s.ty - s.y) * s.progress;
+      spawnParticle(cx, cy, 'sparkle', { size: 18, life: 24, vy: rand(-0.3, 0.3) });
+      if (s.progress >= 1) {
+        state.rareProps.push({ col: 1, x: s.tx, y: s.ty, life: 2200, glow: [255, 235, 120] });
+        for (let i = 0; i < 18; i++) spawnParticle(s.tx, s.ty - 12, 'sparkle', { vx: rand(-2, 2), vy: rand(-2.5, -0.3), life: 55 });
+        state.heroes.forEach(h => { h.radiancePulse = 220; h.bond = Math.min(100, h.bond + 6); });
+        state.shootingStar = null;
+      }
+    }
+
+    // Occasional automatic rare event (~every 4-5 minutes)
+    if (state.tick > 600 && state.tick % 8500 === 0) triggerRareEvent();
+
+    // Natural flora sprouting & growth
+    if (state.tick % 160 === 0 && state.flora.length < 18) spawnFlora();
+    const growthBoost = (state.growLamp ? 1.8 : 1.0) * (0.7 + state.humidity);
+    for (let i = state.flora.length - 1; i >= 0; i--) {
+      const f = state.flora[i];
+      if (f.kind === 3 && f.falling) {
+        f.vy += 0.25; f.y += f.vy;
+        const gy = JAR.groundY(f.x);
+        if (f.y >= gy) { f.y = gy; f.falling = false; f.vy = 0; }
+      } else if (f.kind < 3 && f.growth < 5) {
+        f.growth = Math.min(5, f.growth + 0.0032 * growthBoost);
+      }
+    }
+
+    // Rare prop lifetime & radiance motes
+    for (let i = state.rareProps.length - 1; i >= 0; i--) {
+      const rp = state.rareProps[i];
+      rp.life--;
+      if (state.tick % 18 === 0) spawnParticle(rp.x + rand(-14, 14), rp.y - rand(6, 22), 'sparkle', { size: 14, life: 36, vy: -0.45 });
+      if (rp.life <= 0) state.rareProps.splice(i, 1);
+    }
+
+    // Update Sentient Heroes
+    state.heroes.forEach(h => {
+      h.animTick++;
+      if (h.radiancePulse > 0) h.radiancePulse--;
+      if (h.speech && --h.speech.timer <= 0) h.speech = null;
+      h.actionTimer--;
+
+      // Ascended Radiance motes for bonded heroes
+      if ((h.bond >= 60 || h.radiancePulse > 0) && state.tick % 16 === 0) {
+        spawnParticle(h.x + rand(-16, 16), h.y - rand(14, 34), 'sparkle', { size: 13, life: 32, vy: -0.5 });
+      }
+
+      // Hero sleep & wake schedule
+      const wantsSleep = (h.id === 'luma') ? (nightF < 0.2 && state.simHour > 10 && state.simHour < 15) : (nightF > 0.78 && h.id !== 'barnaby');
+
+      if (h.actionTimer <= 0) {
+        if (wantsSleep) {
+          h.action = 'sleep';
+          h.actionTimer = rand(180, 320);
+        } else {
+          const r = Math.random();
+          if (r < 0.55) {
+            h.action = 'walk';
+            if (h.id === 'pip') {
+              h.targetX = rand(490, 690);
+            } else if (h.id === 'luma') {
+              h.targetX = rand(JAR.left + 70, JAR.right - 70);
+              h.targetY = rand(JAR.airTop + 20, 295);
+            } else if (h.id === 'milo') {
+              // Seek a young plant to water!
+              const young = state.flora.find(f => f.kind < 3 && f.growth < 4.5);
+              h.targetX = young ? young.x - 16 : rand(240, 560);
+            } else {
+              h.targetX = rand(JAR.left + 60, JAR.pond.x1 - 24);
+            }
+            h.actionTimer = rand(120, 220);
+          } else if (r < 0.82) {
+            h.action = 'special';
+            h.actionTimer = rand(75, 120);
+            if (h.id === 'pip' && h.x > JAR.pond.x1 - 10) {
+              SFX.splash();
+              spawnParticle(h.x, h.y + 4, 'splash', { size: 32, life: 25, vy: 0 });
+              spawnParticle(h.x, h.y + 6, 'ripple', { size: 42, life: 40, vy: 0 });
+            } else if (h.id === 'milo') {
+              // Boost nearby flora growth!
+              state.flora.forEach(f => {
+                if (f.kind < 3 && Math.abs(f.x - h.x) < 55) {
+                  f.growth = Math.min(5, f.growth + 0.85);
+                  spawnParticle(f.x, f.y - 18, 'sparkle', { size: 16, life: 40 });
+                }
+              });
+            } else if (h.id === 'luma') {
+              h.radiancePulse = 90;
+              for (let k = 0; k < 5; k++) spawnParticle(h.x + rand(-20, 20), h.y + rand(-20, 20), 'sparkle', { size: 16, life: 42 });
+            }
+          } else {
+            h.action = 'idle';
+            h.actionTimer = rand(70, 140);
+          }
+        }
+      }
+
+      // Hero movement
+      if (h.action === 'walk') {
+        const dx = h.targetX - h.x;
+        if (Math.abs(dx) > 4) {
+          h.facingLeft = dx < 0;
+          h.x += Math.sign(dx) * h.speed;
+        } else {
+          h.action = 'idle';
+        }
+        if (h.id === 'luma') {
+          const dy = h.targetY - h.y;
+          h.y += clamp(dy * 0.04, -0.8, 0.8) + Math.sin(state.tick * 0.08) * 0.35;
+        } else {
+          h.y = JAR.groundY(h.x);
+        }
+      } else if (h.id === 'luma' && h.action !== 'sleep') {
+        h.y += Math.sin(state.tick * 0.07 + h.row) * 0.25;
+      } else if (h.action === 'sleep' && state.tick % 45 === 0) {
+        spawnParticle(h.x + 8, h.y - 36, 'zzz', { size: 18, life: 55, vx: 0.25, vy: -0.45 });
+      }
+    });
+
+    // Periodic friendly talk to Kyle (~every 18-26 seconds)
+    if (state.tick % 620 === 0 && !state.topAlert) {
+      const awake = state.heroes.filter(h => h.action !== 'sleep');
+      if (awake.length > 0) {
+        const speaker = pick(awake);
+        const def = HERO_DEFS[speaker.row];
+        const pool = Math.random() < 0.5 ? def.greetings[period] : def.idleLines;
+        const msg = pick(pool);
+        speaker.speech = { text: msg, timer: 210 };
+        pushBanner(speaker.row, 1, speaker.name, msg, 240);
+        SFX.talk();
+      }
+    }
+
+    // Update Autonomous Wild Critters (Wandering, Seeking, Eating, Aging, Reproducing)
+    for (let i = state.critters.length - 1; i >= 0; i--) {
+      const c = state.critters[i];
+      c.animTick++;
+      c.age++;
+      if (c.stateTimer > 0) c.stateTimer--;
+
+      // Seek nearest mature food/flora
+      let targetFood = null, bestD2 = c.senseRadius * c.senseRadius;
+      if (c.realm !== 'pond') {
+        for (let f = 0; f < state.flora.length; f++) {
+          const fl = state.flora[f];
+          if (fl.growth < 2.2) continue;
+          const dx = fl.x - c.x, dy = fl.y - c.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestD2) { bestD2 = d2; targetFood = { fl, idx: f }; }
+        }
+      }
+
+      if (c.realm === 'pond') {
+        if (Math.random() < 0.025) c.vx = rand(-c.speed, c.speed);
+        if (Math.random() < 0.025) c.vy = rand(-0.35, 0.35);
+        c.x += c.vx; c.y += c.vy;
+        if (c.x < JAR.pond.x1 + 16) { c.x = JAR.pond.x1 + 16; c.vx = Math.abs(c.vx); }
+        if (c.x > JAR.pond.x2 - 16) { c.x = JAR.pond.x2 - 16; c.vx = -Math.abs(c.vx); }
+        if (c.y < JAR.pond.y1 + 10) { c.y = JAR.pond.y1 + 10; c.vy = Math.abs(c.vy); }
+        if (c.y > JAR.pond.y2 - 10) { c.y = JAR.pond.y2 - 10; c.vy = -Math.abs(c.vy); }
+        c.facingLeft = c.vx < 0;
+        if (Math.random() < 0.008) c.energy += 18; // Pond algae grazing
+      } else if (c.realm === 'air') {
+        if (targetFood && Math.random() < 0.6) {
+          c.vx += Math.sign(targetFood.fl.x - c.x) * 0.08;
+          c.vy += Math.sign((targetFood.fl.y - 18) - c.y) * 0.08;
+        } else {
+          c.vx += rand(-0.12, 0.12);
+          c.vy += rand(-0.10, 0.10);
+        }
+        c.vx = clamp(c.vx, -c.speed, c.speed);
+        c.vy = clamp(c.vy, -c.speed * 0.75, c.speed * 0.75);
+        c.x += c.vx; c.y += c.vy;
+        if (c.x < JAR.left + 32)  { c.x = JAR.left + 32;  c.vx = Math.abs(c.vx); }
+        if (c.x > JAR.right - 32) { c.x = JAR.right - 32; c.vx = -Math.abs(c.vx); }
+        if (c.y < JAR.airTop + 8) { c.y = JAR.airTop + 8; c.vy = Math.abs(c.vy); }
+        if (c.y > 330)            { c.y = 330;            c.vy = -Math.abs(c.vy); }
+        c.facingLeft = c.vx < 0;
+      } else {
+        // Ground walkers (Beetle, Snail, Slime)
+        if (targetFood) {
+          c.vx = Math.sign(targetFood.fl.x - c.x) * c.speed;
+        } else if (Math.random() < 0.02) {
+          c.vx = (Math.random() < 0.5 ? -1 : 1) * c.speed * rand(0.5, 1.0);
+        }
+        c.x += c.vx;
+        if (c.x < JAR.left + 26)      { c.x = JAR.left + 26;      c.vx = Math.abs(c.vx); }
+        if (c.x > JAR.pond.x1 - 12)   { c.x = JAR.pond.x1 - 12;   c.vx = -Math.abs(c.vx); }
+        c.y = JAR.groundY(c.x);
+        c.facingLeft = c.vx < 0;
+      }
+
+      // Consume resource
+      if (targetFood && bestD2 < 520) {
+        c.energy += targetFood.fl.nutrition;
+        c.state = 'eat'; c.stateTimer = 35;
+        if (targetFood.fl.kind === 3) {
+          state.flora.splice(targetFood.idx, 1);
+        } else {
+          targetFood.fl.growth = Math.max(0.5, targetFood.fl.growth - 2.2);
+        }
+        spawnParticle(c.x, c.y - 14, 'sparkle', { size: 12, life: 24 });
+      }
+
+      // Metabolism
+      c.energy -= 0.055 + (c.speed * c.speed) * 0.025;
+
+      // Reproduction with genetic mutation
+      if (c.energy >= 145 && c.age > 240 && state.critters.length < 28) {
+        c.energy *= 0.52;
+        c.state = 'repro'; c.stateTimer = 45;
+        spawnCritter(
+          c.typeIdx, c.x + rand(-10, 10), c.y,
+          c.generation + 1,
+          c.speed + rand(-0.12, 0.12),
+          c.senseRadius + rand(-10, 10),
+          c.energy
+        );
+        spawnParticle(c.x, c.y - 16, 'heart', { size: 16, life: 42 });
+        if (c.generation + 1 >= 3 && Math.random() < 0.4) {
+          pushBanner(2, 1, 'Milo', `Gen ${c.generation + 1} ${c.name} was born, Kyle!`, 200);
+        }
+      }
+
+      // Death & nutrient recycling
+      if (c.energy <= 0 || c.age >= c.maxAge) {
+        if (c.realm !== 'pond') spawnFoodDrop(c.x, c.y - 4, 2);
+        state.critters.splice(i, 1);
+      }
+    }
+
+    // Ecosystem Crisis Alert if population drops critically low
+    if (state.critters.length <= 4 && !state.topAlert && state.tick % 450 === 0) {
+      triggerTopAlert('⚠ ECOSYSTEM LOW ⚠', 'Kyle! Drop spores to help the colony recover!', '#ff7b7b', 4, 5, true);
+      pushBanner(0, 4, 'Barnaby', 'Kyle! Wild critters are getting scarce—use the Spore Pouch!', 300);
+      spawnCritter(2); spawnCritter(4);
+    }
+
+    // Update ambient dust motes / bioluminescent spores
+    state.dustMotes.forEach(m => {
+      m.phase += 0.03;
+      m.y -= m.spd * (nightF > 0.5 ? 1.3 : 0.6);
+      m.x += Math.sin(m.phase) * 0.25;
+      if (m.y < JAR.airTop) { m.y = 355; m.x = rand(JAR.left + 25, JAR.right - 25); }
+    });
+
+    // Update glass condensation droplets
+    for (let i = state.droplets.length - 1; i >= 0; i--) {
+      const d = state.droplets[i];
+      d.y += d.vy;
+      d.life--;
+      if (d.life <= 0 || d.y > 410) state.droplets.splice(i, 1);
+    }
+
+    // Update particles
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const p = state.particles[i];
+      p.x += p.vx; p.y += p.vy; p.life--;
+      if (p.life <= 0) state.particles.splice(i, 1);
+    }
+
+    if (state.topAlert && --state.topAlert.timer <= 0) state.topAlert = null;
+    if (state.banner.timer > 0) state.banner.timer--;
+
+    // Auto-save every 30 seconds
+    if (Date.now() - state.lastSave > 30000) { saveWorld(); state.lastSave = Date.now(); }
+  }
+
+  // =========================================================================
+  // 9. RENDERING ENGINE (Masterpiece Layers + Additive Radiance)
+  // =========================================================================
+  function renderLight(x, y, radius, rgb, intensity) {
+    const lx = x * 0.5, ly = y * 0.5, lr = radius * 0.5;
+    const grad = gctx.createRadialGradient(lx, ly, 1, lx, ly, lr);
+    grad.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${intensity})`);
+    grad.addColorStop(0.5, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${intensity * 0.35})`);
+    grad.addColorStop(1, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0)`);
+    gctx.fillStyle = grad;
+    gctx.beginPath();
+    gctx.arc(lx, ly, lr, 0, Math.PI * 2);
+    gctx.fill();
+  }
+
+  function renderFrame() {
+    const nightF = getNightFactor(state.simHour);
+
+    // 1. Day / Night Crossfade Backdrop
+    if (IMG.day && IMG.day.naturalWidth > 0) {
+      ctx.drawImage(IMG.day, 0, 0, W, H);
+    } else {
+      ctx.fillStyle = '#112224'; ctx.fillRect(0, 0, W, H);
+    }
+    if (nightF > 0.01 && IMG.night && IMG.night.naturalWidth > 0) {
+      ctx.save();
+      ctx.globalAlpha = nightF;
+      ctx.drawImage(IMG.night, 0, 0, W, H);
+      ctx.restore();
+    }
+
+    // Dawn / Sunset Atmospheric Tint
+    if (state.simHour >= 5.5 && state.simHour <= 8.5) {
+      const a = Math.sin((state.simHour - 5.5) / 3 * Math.PI) * 0.16;
+      ctx.fillStyle = `rgba(255, 160, 120, ${a})`;
+      ctx.fillRect(0, 0, W, H);
+    } else if (state.simHour >= 17 && state.simHour <= 20) {
+      const a = Math.sin((state.simHour - 17) / 3 * Math.PI) * 0.22;
+      ctx.fillStyle = `rgba(255, 125, 65, ${a})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    // 2. Clip to Jar Interior for All Living Entities
+    ctx.save();
+    drawRoundRect(ctx, JAR.left - 8, JAR.top - 6, JAR.right - JAR.left + 16, JAR.bottom - JAR.top + 12, 118);
+    ctx.clip();
+
+    // Grow Lamp Volumetric Cone
+    if (state.growLamp) {
+      const lg = ctx.createLinearGradient(W / 2, JAR.top - 20, W / 2, 410);
+      lg.addColorStop(0, 'rgba(255, 232, 165, 0.36)');
+      lg.addColorStop(1, 'rgba(255, 220, 130, 0.0)');
+      ctx.fillStyle = lg;
+      ctx.beginPath();
+      ctx.moveTo(410, JAR.top - 10); ctx.lineTo(550, JAR.top - 10);
+      ctx.lineTo(740, 415); ctx.lineTo(220, 415);
+      ctx.closePath(); ctx.fill();
+    }
+
+    // Flora & Dropped Resources
+    state.flora.forEach(f => {
+      if (f.kind === 3) {
+        drawCell('flora', 3, f.propCol, f.x - 14, f.y - 24, 28, 28);
+      } else {
+        const col = Math.min(5, Math.floor(f.growth));
+        const sz = f.kind === 1 ? 42 : 38;
+        drawCell('flora', f.kind, col, f.x - sz / 2, f.y - sz + 6, sz, sz);
+      }
+    });
+
+    // Rare Event Props
+    state.rareProps.forEach(rp => {
+      const bob = rp.col === 1 ? Math.sin(state.tick * 0.08) * 4 : 0;
+      drawCell('flora', 4, rp.col, rp.x - 24, rp.y - 44 + bob, 48, 48);
+    });
+
+    // Wild Critters
+    state.critters.forEach(c => {
+      let col = Math.floor(c.animTick / 8) % 4;
+      if (c.state === 'eat' && c.stateTimer > 0) col = 4;
+      else if (c.state === 'repro' && c.stateTimer > 0) col = 5;
+      else if (c.realm === 'air' && nightF > 0.5 && (c.animTick % 50 < 15)) col = 3;
+      drawCell('critters', c.row, col, c.x - c.size / 2, c.y - c.size + 4, c.size, c.size, c.facingLeft);
+    });
+
+    // Sentient Heroes
+    state.heroes.forEach(h => {
+      let col = 0;
+      if (h.action === 'sleep') col = 5;
+      else if (h.action === 'special') col = 4;
+      else if (h.action === 'walk') col = 1 + (Math.floor(h.animTick / 8) % 3);
+      else col = (Math.floor(h.animTick / 25) % 2 === 0) ? 0 : 1;
+
+      const sz = 58;
+      // Subtle grounded shadow
+      if (h.id !== 'luma') {
+        ctx.fillStyle = 'rgba(0,0,0,0.28)';
+        ctx.beginPath(); ctx.ellipse(h.x, h.y + 2, 18, 5, 0, 0, Math.PI * 2); ctx.fill();
+      }
+      drawCell('heroes', h.row, col, h.x - sz / 2, h.y - sz + 8, sz, sz, h.facingLeft);
+    });
+
+    // Ambient Dust Motes / Bioluminescent Night Spores
+    state.dustMotes.forEach(m => {
+      const pulse = 0.45 + 0.55 * Math.sin(m.phase * 2);
+      ctx.fillStyle = nightF > 0.45
+        ? `rgba(120, 255, 235, ${pulse * 0.85})`
+        : `rgba(255, 240, 190, ${pulse * 0.45})`;
+      ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Sprite Particles (Sparkles, Hearts, Splashes, Zzz)
+    state.particles.forEach(p => {
+      const a = clamp(p.life / p.maxLife, 0, 1);
+      if (p.type === 'sparkle')      drawCell('ui', 3, Math.floor((1 - a) * 3), p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, false, a);
+      else if (p.type === 'mist')    drawCell('ui', 3, 4, p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, false, a * 0.85);
+      else if (p.type === 'splash')  drawCell('ui', 4, 0, p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, false, a);
+      else if (p.type === 'ripple')  drawCell('ui', 4, 1, p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, false, a);
+      else if (p.type === 'heart')   drawCell('ui', 4, 2, p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, false, a);
+      else if (p.type === 'multiheart') drawCell('ui', 4, 3, p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, false, a);
+      else if (p.type === 'zzz')     drawCell('ui', 4, 5, p.x - p.size / 2, p.y - p.size / 2, p.size, p.size, false, a);
+    });
+
+    // 3. ADDITIVE RADIANCE & GLOW PASS
+    gctx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
+    const glowScale = 0.55 + nightF * 0.75; // Stronger radiance at dusk & night
+
+    state.heroes.forEach(h => {
+      const breathe = 1 + 0.14 * Math.sin(state.tick * 0.08 + h.row);
+      const ascended = (h.bond >= 60 || h.radiancePulse > 0) ? 1.45 : 1.0;
+      let baseInt = (h.id === 'barnaby' || h.id === 'luma') ? 0.45 : 0.24;
+      if (h.action === 'special') baseInt += 0.22;
+      if (h.action === 'sleep') baseInt *= 0.45;
+      const gx = h.id === 'barnaby' ? h.x + (h.facingLeft ? -16 : 16) : h.x;
+      renderLight(gx, h.y - 24, 68 * breathe * ascended, h.glowColor, Math.min(0.85, baseInt * glowScale * ascended));
+    });
+
+    state.critters.forEach(c => {
+      const pulse = 0.75 + 0.25 * Math.sin(state.tick * 0.12 + c.x);
+      const inten = (c.typeIdx === 4 ? 0.52 : 0.26) * glowScale * pulse;
+      renderLight(c.x, c.y - 10, c.typeIdx === 4 ? 38 : 26, c.glowColor, inten);
+    });
+
+    state.flora.forEach(f => {
+      if (f.growth >= 2.5 || f.kind === 3) {
+        renderLight(f.x, f.y - 16, 36, f.glowColor, 0.22 * glowScale);
+      }
+    });
+
+    state.rareProps.forEach(rp => {
+      const p = 0.8 + 0.2 * Math.sin(state.tick * 0.1);
+      renderLight(rp.x, rp.y - 20, 88 * p, rp.glow, 0.65 * p);
+    });
+
+    if (state.growLamp) renderLight(W / 2, 260, 260, [255, 225, 145], 0.34);
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.drawImage(glowCanvas, 0, 0, W, H);
+    ctx.restore();
+
+    // 4. Glass Condensation Droplets & Curved Rim Glare (on top of critters!)
+    state.droplets.forEach(d => {
+      ctx.fillStyle = `rgba(210, 245, 255, ${clamp(d.life / 120, 0, 0.65)})`;
+      ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Subtle specular glass highlight stroke
+    ctx.strokeStyle = `rgba(220, 248, 255, ${0.14 - nightF * 0.04})`;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(JAR.left + 95, JAR.top + 95, 86, Math.PI * 1.05, Math.PI * 1.38);
+    ctx.stroke();
+
+    ctx.restore(); // End Jar Clip
+
+    // 5. Floating Pixel Speech Bubbles (unclipped so text is crisp)
+    state.heroes.forEach(h => {
+      if (!h.speech) return;
+      ctx.font = 'bold 12px "Courier New", monospace';
+      const tw = ctx.measureText(h.speech.text).width;
+      const bw = tw + 18, bh = 26;
+      const bx = clamp(h.x - bw / 2, 16, W - bw - 16);
+      const by = Math.max(64, h.y - 82);
+      ctx.fillStyle = 'rgba(24, 19, 16, 0.9)';
+      drawRoundRect(ctx, bx, by, bw, bh, 6); ctx.fill();
+      ctx.strokeStyle = '#d4a85c'; ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = '#fff5dc';
+      ctx.fillText(h.speech.text, bx + 9, by + 17);
+    });
+
+    // 6. BOTTOM MINIMAL PIXEL HUD + CLOCK + EVENT BANNER
+    renderBottomHUD(nightF);
+
+    // 7. TOP RARE-EVENT FLASH BANNER
+    if (state.topAlert) renderTopAlert();
+
+    // 8. INSPECTOR CARD & GEAR MENU
+    if (state.inspected) renderInspector();
+    if (state.menuOpen)  renderSettingsMenu();
+  }
+
+  function renderBottomHUD(nightF) {
+    const hudY = H - 62;
+    // Sleek dark wood & brass bar
+    ctx.fillStyle = 'rgba(20, 15, 13, 0.88)';
+    ctx.fillRect(0, hudY, W, 62);
+    ctx.fillStyle = '#9c753d';
+    ctx.fillRect(0, hudY, W, 2);
+
+    // Left: Hero Portrait + Cozy Event Banner
+    const b = state.banner;
+    drawCell('portraits', b.heroRow, b.moodCol, 8, hudY + 4, 54, 54);
+    ctx.fillStyle = '#f3d082';
+    ctx.font = 'bold 12px "Courier New", monospace';
+    ctx.fillText(`${b.speaker.toUpperCase()}  •  DAY ${state.dayCount}`, 68, hudY + 20);
+    ctx.fillStyle = '#f6efe0';
+    ctx.font = '12px "Courier New", monospace';
+    const msg = b.text.length > 44 ? b.text.slice(0, 43) + '…' : b.text;
+    ctx.fillText(msg, 68, hudY + 40);
+
+    // Center-Right: Minimal Themed Sun/Moon Clock
+    const clockX = 432;
+    drawCell('ui', 0, nightF > 0.5 ? 2 : 1, clockX, hudY + 6, 48, 48);
+    const hh = Math.floor(state.simHour) % 12 || 12;
+    const mm = String(Math.floor((state.simHour % 1) * 60)).padStart(2, '0');
+    const ap = state.simHour >= 12 ? 'PM' : 'AM';
+    ctx.fillStyle = '#f8e6bd';
+    ctx.font = 'bold 12px "Courier New", monospace';
+    ctx.fillText(`${hh}:${mm} ${ap}`, clockX + 52, hudY + 26);
+    ctx.fillStyle = '#9cd8c8';
+    ctx.font = '11px "Courier New", monospace';
+    ctx.fillText(`POP:${state.critters.length} G${state.maxGen}`, clockX + 52, hudY + 44);
+
+    // Right: 6 Batch-6 Touch Tool Buttons + Gear
+    for (let t = 0; t < 6; t++) {
+      const bx = 566 + t * 54;
+      const by = hudY + 7;
+      const isActive = (t === state.activeTool) || (t === 2 && state.growLamp) || (t === 5 && state.timeMode === 'timelapse');
+      if (isActive) {
+        ctx.fillStyle = 'rgba(255, 215, 110, 0.28)';
+        drawRoundRect(ctx, bx - 3, by - 3, 52, 52, 8); ctx.fill();
+        ctx.strokeStyle = '#ffd66b'; ctx.lineWidth = 2; ctx.stroke();
+      }
+      drawCell('ui', 1, t, bx, by, 46, 46);
+    }
+    // Gear button
+    drawCell('ui', 0, 5, 902, hudY + 9, 44, 44);
+  }
+
+  function renderTopAlert() {
+    const a = state.topAlert;
+    const pulse = 0.7 + 0.3 * Math.sin(state.tick * 0.25);
+    const fade = clamp(Math.min(a.timer / 30, (a.maxTimer - a.timer) / 20), 0, 1);
+    ctx.save();
+    ctx.globalAlpha = fade;
+    // Full-screen subtle edge flash
+    ctx.strokeStyle = a.color;
+    ctx.lineWidth = 8 * pulse;
+    ctx.strokeRect(4, 4, W - 8, H - 8);
+
+    // Top banner plaque
+    const bw = 520, bh = 54, bx = (W - bw) / 2, by = 14;
+    ctx.fillStyle = 'rgba(18, 14, 22, 0.94)';
+    drawRoundRect(ctx, bx, by, bw, bh, 10); ctx.fill();
+    ctx.strokeStyle = a.color; ctx.lineWidth = 3; ctx.stroke();
+
+    drawCell('flora', a.iconRow, a.iconCol, bx + 10, by + 5, 44, 44);
+    ctx.fillStyle = a.color;
+    ctx.font = 'bold 15px "Courier New", monospace';
+    ctx.fillText(a.title, bx + 64, by + 24);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = '12px "Courier New", monospace';
+    ctx.fillText(a.subtitle, bx + 64, by + 42);
+    ctx.restore();
+  }
+
+  function renderInspector() {
+    const e = state.inspected;
+    const px = 20, py = 74, pw = 250, ph = 148;
+    ctx.fillStyle = 'rgba(28, 21, 17, 0.95)';
+    drawRoundRect(ctx, px, py, pw, ph, 10); ctx.fill();
+    ctx.strokeStyle = '#c89b52'; ctx.lineWidth = 3; ctx.stroke();
+
+    if (e.isHero) {
+      drawCell('portraits', e.row, e.bond >= 60 ? 1 : 0, px + 12, py + 14, 62, 62);
+      ctx.fillStyle = '#ffe299'; ctx.font = 'bold 14px "Courier New", monospace';
+      ctx.fillText(e.name, px + 84, py + 32);
+      ctx.fillStyle = '#c7d8d0'; ctx.font = '11px "Courier New", monospace';
+      ctx.fillText(e.title, px + 84, py + 48);
+      ctx.fillText(`State: ${e.action}`, px + 84, py + 66);
+      ctx.fillStyle = '#ffb3c6';
+      ctx.fillText(`Bond with Kyle: ${Math.round(e.bond)}%`, px + 14, py + 98);
+      ctx.fillStyle = '#3a2b24'; ctx.fillRect(px + 14, py + 106, 220, 10);
+      ctx.fillStyle = e.bond >= 60 ? '#ffe078' : '#ff7b9c';
+      ctx.fillRect(px + 14, py + 106, 220 * (e.bond / 100), 10);
+      ctx.fillStyle = '#9be8d8';
+      ctx.fillText(e.bond >= 60 ? '✦ RADIANT AURA ACTIVE' : 'Pet to awaken Radiance!', px + 14, py + 134);
+    } else {
+      drawCell('critters', e.row, 0, px + 16, py + 18, 48, 48);
+      ctx.fillStyle = '#a8f0c6'; ctx.font = 'bold 14px "Courier New", monospace';
+      ctx.fillText(e.name, px + 74, py + 34);
+      ctx.fillStyle = '#e8dfd0'; ctx.font = '11px "Courier New", monospace';
+      ctx.fillText(`Generation: ${e.generation}`, px + 74, py + 52);
+      ctx.fillText(`Speed: ${e.speed.toFixed(2)}  Sense: ${Math.round(e.senseRadius)}`, px + 14, py + 84);
+      ctx.fillText(`Energy: ${Math.round(e.energy)} / 145`, px + 14, py + 104);
+      ctx.fillStyle = '#3a2b24'; ctx.fillRect(px + 14, py + 112, 220, 10);
+      ctx.fillStyle = '#6df09e'; ctx.fillRect(px + 14, py + 112, 220 * clamp(e.energy / 145, 0, 1), 10);
+      ctx.fillStyle = '#b9c9c4'; ctx.fillText(`Age: ${Math.round((e.age / e.maxAge) * 100)}%`, px + 14, py + 136);
+    }
+  }
+
+  function renderSettingsMenu() {
+    const mx = W - 260, my = 80, mw = 240, mh = 186;
+    ctx.fillStyle = 'rgba(20, 16, 15, 0.95)';
+    drawRoundRect(ctx, mx, my, mw, mh, 10); ctx.fill();
+    ctx.strokeStyle = '#c89b52'; ctx.lineWidth = 3; ctx.stroke();
+    ctx.fillStyle = '#f5d284'; ctx.font = 'bold 14px "Courier New", monospace';
+    ctx.fillText("KYLE'S TERRARIUM", mx + 18, my + 28);
+
+    const btns = [
+      SFX.muted ? '🔇 Sound: OFF' : '🔊 Sound: ON',
+      '✦ Summon Rare Event',
+      '💾 Save World Now',
+      '↻ Reset Ecosystem'
+    ];
+    btns.forEach((label, idx) => {
+      const by = my + 44 + idx * 34;
+      ctx.fillStyle = '#332822';
+      drawRoundRect(ctx, mx + 14, by, mw - 28, 28, 6); ctx.fill();
+      ctx.strokeStyle = '#82623a'; ctx.lineWidth = 1.5; ctx.stroke();
+      ctx.fillStyle = '#fff3d6'; ctx.font = '12px "Courier New", monospace';
+      ctx.fillText(label, mx + 24, by + 18);
+    });
+  }
+
+  // =========================================================================
+  // 10. TOUCH & POINTER CONTROLS
+  // =========================================================================
+  function handleInput(clientX, clientY) {
+    SFX.unlock();
+    const rect = canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) * (W / rect.width);
+    const y = (clientY - rect.top) * (H / rect.height);
+
+    // Settings Menu clicks
+    if (state.menuOpen) {
+      const mx = W - 260, my = 80, mw = 240;
+      if (x >= mx && x <= mx + mw && y >= my && y <= my + 186) {
+        const idx = Math.floor((y - (my + 44)) / 34);
+        if (idx === 0) { SFX.muted = !SFX.muted; SFX.click(); }
+        else if (idx === 1) { state.menuOpen = false; triggerRareEvent(); }
+        else if (idx === 2) { saveWorld(); pushBanner(0, 1, 'Barnaby', 'Saved your terrarium safely, Kyle!', 180); SFX.click(); state.menuOpen = false; }
+        else if (idx === 3) { localStorage.removeItem(SAVE_KEY); seedWorld(); state.menuOpen = false; SFX.click(); }
+        return;
+      }
+      state.menuOpen = false;
+      return;
+    }
+
+    // Bottom HUD clicks
+    if (y >= H - 62) {
+      if (x >= 896) { state.menuOpen = !state.menuOpen; SFX.click(); return; }
+      for (let t = 0; t < 6; t++) {
+        const bx = 566 + t * 54;
+        if (x >= bx - 4 && x <= bx + 50) {
+          SFX.click();
+          if (t === 2) { state.growLamp = !state.growLamp; SFX.lamp(); }
+          else if (t === 5) {
+            state.timeMode = state.timeMode === 'realtime' ? 'timelapse' : 'realtime';
+            pushBanner(3, 2, 'Luma', state.timeMode === 'timelapse' ? 'Time-Lapse ON! Watch the sky spin, Kyle!' : 'Synced back to real time, Kyle.', 180);
+          } else {
+            state.activeTool = t;
+            if (t !== 3) state.inspected = null;
+          }
+          return;
+        }
+      }
+      return;
+    }
+
+    // Dismiss inspector if tapping outside
+    if (state.inspected && x < 275 && y < 225) { state.inspected = null; return; }
+
+    // Jar interior interactions
+    if (x < JAR.left || x > JAR.right || y < JAR.top || y > JAR.bottom) return;
+
+    if (state.activeTool === 0) {
+      // Spore Pouch: drop food & spore cluster
+      SFX.spore();
+      spawnFoodDrop(x, y);
+      if (Math.random() < 0.45) spawnFlora(x, null, 0.2);
+      for (let i = 0; i < 6; i++) spawnParticle(x + rand(-14, 14), y + rand(-14, 14), 'sparkle', { size: 15, life: 30 });
+    } else if (state.activeTool === 1) {
+      // Mist Bottle
+      SFX.mist();
+      state.humidity = Math.min(1.0, state.humidity + 0.2);
+      for (let i = 0; i < 7; i++) spawnParticle(x + rand(-35, 35), y + rand(-25, 25), 'mist', { size: 28, life: 45, vy: 0.25 });
+      for (let i = 0; i < 6; i++) state.droplets.push({ x: x + rand(-45, 45), y: y + rand(-30, 30), r: rand(1.5, 3.2), vy: rand(0.15, 0.45), life: rand(160, 320) });
+      state.flora.forEach(f => { if (f.kind < 3 && Math.abs(f.x - x) < 95) f.growth = Math.min(5, f.growth + 0.5); });
+    } else if (state.activeTool === 3) {
+      // Magnifying Glass: inspect nearest hero or wild critter
+      let best = null, bestD = 52;
+      [...state.heroes, ...state.critters].forEach(e => {
+        const d = Math.hypot(e.x - x, (e.y - 18) - y);
+        if (d < bestD) { bestD = d; best = e; }
+      });
+      state.inspected = best;
+      if (best) SFX.click();
+    } else if (state.activeTool === 4) {
+      // Heart Hand: pet a hero (or cheer critters)
+      const hero = state.heroes.find(h => Math.hypot(h.x - x, (h.y - 24) - y) < 55);
+      if (hero) {
+        SFX.pet();
+        hero.bond = Math.min(100, hero.bond + 12);
+        hero.radiancePulse = 150;
+        const line = pick(HERO_DEFS[hero.row].petLines);
+        hero.speech = { text: line, timer: 200 };
+        pushBanner(hero.row, 1, hero.name, line, 240);
+        spawnParticle(hero.x, hero.y - 42, 'multiheart', { size: 32, life: 55, vy: -0.6 });
+      } else {
+        SFX.spore();
+        spawnParticle(x, y, 'heart', { size: 22, life: 40, vy: -0.7 });
+      }
+    }
+  }
+
+  canvas.addEventListener('touchstart', (e) => {
+    e.preventDefault();
+    handleInput(e.touches[0].clientX, e.touches[0].clientY);
+  }, { passive: false });
+  canvas.addEventListener('mousedown', (e) => handleInput(e.clientX, e.clientY));
+
+  // =========================================================================
+  // 11. LOCAL STORAGE AUTO-SAVE
+  // =========================================================================
+  function saveWorld() {
+    try {
+      const payload = {
+        dayCount: state.dayCount, maxGen: state.maxGen, growLamp: state.growLamp,
+        heroBonds: state.heroes.map(h => h.bond),
+        critters: state.critters.map(c => ({ t: c.typeIdx, x: c.x, y: c.y, g: c.generation, s: c.speed, r: c.senseRadius, e: c.energy })),
+        flora: state.flora.filter(f => f.kind < 3).map(f => ({ k: f.kind, x: f.x, g: f.growth }))
+      };
+      localStorage.setItem(SAVE_KEY, JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  function loadWorld() {
+    try {
+      const raw = localStorage.getItem(SAVE_KEY);
+      if (!raw) return false;
+      const p = JSON.parse(raw);
+      seedWorld();
+      state.dayCount = p.dayCount || 1;
+      state.maxGen = p.maxGen || 1;
+      state.growLamp = !!p.growLamp;
+      if (Array.isArray(p.heroBonds)) p.heroBonds.forEach((b, i) => { if (state.heroes[i]) state.heroes[i].bond = b; });
+      if (Array.isArray(p.critters) && p.critters.length > 0) {
+        state.critters = [];
+        p.critters.forEach(c => spawnCritter(c.t, c.x, c.y, c.g, c.s, c.r, c.e));
+      }
+      if (Array.isArray(p.flora) && p.flora.length > 0) {
+        state.flora = [];
+        p.flora.forEach(f => spawnFlora(f.x, f.k, f.g));
+      }
+      return true;
+    } catch (_) { return false; }
+  }
+
+  // =========================================================================
+  // 12. MAIN 30 FPS LOOP
+  // =========================================================================
+  let lastT = 0;
+  function loop(now) {
+    if (now - lastT >= 33) {
+      lastT = now;
+      if (assetsReady) {
+        updateSimulation();
+        renderFrame();
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+
+  loadAllAssets(() => {
+    if (!loadWorld()) seedWorld();
+    requestAnimationFrame(loop);
+  });
+})();
+</script>
+</body>
+</html>
